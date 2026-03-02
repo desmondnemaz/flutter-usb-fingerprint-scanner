@@ -14,7 +14,7 @@ class FingerprintApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        useMaterial3: true, 
+        useMaterial3: true,
         colorSchemeSeed: Colors.deepPurple,
       ),
       home: const HomePage(),
@@ -30,35 +30,34 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  // Must match the name in your MainActivity.kt
   static const platform = MethodChannel('com.finger.get/battery');
 
   // --- DATA STORAGE ---
-  final List<String> _enrolledTemplates = []; 
+  final List<String> _enrolledTemplates = [];
   Uint8List? _lastCapturedImage;
-  String _status = "Initialize the device first";
+  String _status = "Connect scanner to begin";
   bool _isProcessing = false;
 
-  // 1. Initialize the Fingerprint Hardware
+  // 1. Initialize Hardware
   Future<void> _initDevice() async {
     setState(() => _isProcessing = true);
     try {
       final int result = await platform.invokeMethod('opendev');
       setState(() {
-        _status = (result == 0) ? "Scanner Online" : "Init Failed: $result";
+        _status = (result == 0) ? "Scanner Online" : "Connection Failed";
       });
     } on PlatformException catch (e) {
-      setState(() => _status = "Hardware Error: ${e.message}");
+      setState(() => _status = "Error: ${e.message}");
     } finally {
       setState(() => _isProcessing = false);
     }
   }
 
-  // 2. Enroll: Capture finger and add it to our List
+  // 2. Enroll Fingerprint
   Future<void> _enrollFinger() async {
     setState(() {
       _isProcessing = true;
-      _status = "Scanning... Place finger on sensor";
+      _status = "Place finger on sensor...";
     });
 
     try {
@@ -68,52 +67,51 @@ class _HomePageState extends State<HomePage> {
         final Uint8List image = result['bytes'];
 
         setState(() {
-          _enrolledTemplates.add(template); 
+          _enrolledTemplates.add(template);
           _lastCapturedImage = image;
-          _status = "Enroll Success! Count: ${_enrolledTemplates.length}";
+          _status = "Enrolled! Total: ${_enrolledTemplates.length}";
         });
       }
     } on PlatformException catch (e) {
-      setState(() => _status = "Enroll Error: ${e.message}");
+      setState(() => _status = "Enrollment Failed");
     } finally {
       setState(() => _isProcessing = false);
     }
   }
 
-  // 3. Search: Compare live finger against the entire List
+  // 3. Search / Identify
   Future<void> _searchFinger() async {
     if (_enrolledTemplates.isEmpty) {
-      setState(() => _status = "Enroll a finger first!");
+      setState(() => _status = "Please enroll a finger first");
       return;
     }
 
     setState(() {
       _isProcessing = true;
-      _status = "Identify... Place finger on sensor";
+      _status = "Scanning for match...";
     });
 
     try {
-      // Sending the whole list to the Kotlin background loop
       final Map<dynamic, dynamic>? result = await platform.invokeMethod('search', {
         'fpcharlist': _enrolledTemplates,
-        'time': 10000, 
+        'time': 10000,
       });
 
       if (result != null) {
-        final int matchIndex = result['id']; 
+        final int matchIndex = result['id'];
         final int score = result['score'];
         _lastCapturedImage = result['bytes'];
 
         setState(() {
           if (matchIndex != -1) {
-            _status = "Match Found! ID: $matchIndex (Score: $score)";
+            _status = "Match Found: User $matchIndex (Score: $score)";
           } else {
-            _status = "No Match Found in Database";
+            _status = "Fingerprint not recognized";
           }
         });
       }
     } on PlatformException catch (e) {
-      setState(() => _status = "Search Error: ${e.message}");
+      setState(() => _status = "Search Error");
     } finally {
       setState(() => _isProcessing = false);
     }
@@ -123,78 +121,76 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text("Fingerprintsy Terminal"),
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
+        title: const Text("Fingerprint Terminal"),
+        actions: [
+          IconButton(
+            onPressed: () => setState(() => _enrolledTemplates.clear()),
+            icon: const Icon(Icons.delete_sweep),
+            tooltip: "Clear Database",
+          )
+        ],
       ),
       body: Padding(
         padding: const EdgeInsets.all(16.0),
         child: Column(
           children: [
-            // Image Preview (Raw Grayscale Image)
+            // Scanner Preview Area
             Container(
-              width: 180,
-              height: 220,
+              width: 200,
+              height: 240,
               decoration: BoxDecoration(
-                border: Border.all(color: Colors.deepPurple, width: 2),
-                color: Colors.black12,
-                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.deepPurple, width: 3),
+                color: Colors.black,
+                borderRadius: BorderRadius.circular(12),
+                boxShadow: [BoxShadow(color: Colors.black26, blurRadius: 10)],
               ),
-              child: _lastCapturedImage != null 
+              child: _lastCapturedImage != null
                   ? ClipRRect(
-                      borderRadius: BorderRadius.circular(6),
-                      child: Image.memory(_lastCapturedImage!, fit: BoxFit.cover),
+                      borderRadius: BorderRadius.circular(9),
+                      child: Image.memory(
+                        _lastCapturedImage!,
+                        fit: BoxFit.contain,
+                        filterQuality: FilterQuality.high,
+                      ),
                     )
-                  : const Icon(Icons.fingerprint, size: 100, color: Colors.grey),
+                  : const Center(
+                      child: Icon(Icons.fingerprint, size: 100, color: Colors.white24),
+                    ),
             ),
-            
-            const SizedBox(height: 16),
-            Text(_status, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-            const SizedBox(height: 8),
+            const SizedBox(height: 20),
+            Text(_status, textAlign: TextAlign.center, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 10),
             if (_isProcessing) const LinearProgressIndicator(),
             
-            const Divider(height: 40),
+            const Spacer(),
 
-            // Main Controls
+            // Control Buttons
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
-                ElevatedButton.icon(
-                  onPressed: _isProcessing ? null : _initDevice,
-                  icon: const Icon(Icons.usb),
-                  label: const Text("Init"),
-                ),
-                ElevatedButton.icon(
-                  onPressed: _isProcessing ? null : _enrollFinger,
-                  icon: const Icon(Icons.add),
-                  label: const Text("Enroll"),
-                ),
-                ElevatedButton.icon(
-                  onPressed: _isProcessing ? null : _searchFinger,
-                  icon: const Icon(Icons.search),
-                  label: const Text("Search"),
-                ),
+                _actionButton("Init", Icons.power_settings_new, _initDevice),
+                _actionButton("Enroll", Icons.person_add, _enrollFinger),
+                _actionButton("Search", Icons.manage_search, _searchFinger),
               ],
             ),
-
-            const SizedBox(height: 24),
-            const Text("Enrolled Database", style: TextStyle(fontWeight: FontWeight.w200)),
-
-            // List of Enrolled Fingers
+            const SizedBox(height: 20),
+            
+            // Database List
+            const Align(alignment: Alignment.centerLeft, child: Text(" Enrolled Database", style: TextStyle(color: Colors.grey))),
+            const Divider(),
             Expanded(
               child: ListView.builder(
                 itemCount: _enrolledTemplates.length,
                 itemBuilder: (context, index) {
-                  final String raw = _enrolledTemplates[index];
-                  // Using string interpolation for the preview string
-                  final String preview = "${raw.substring(0, 25)}...";
-                  
                   return Card(
+                    elevation: 0,
+                    color: Colors.deepPurple.withOpacity(0.05),
                     child: ListTile(
                       leading: CircleAvatar(child: Text("$index")),
-                      title: Text("User Finger $index"),
-                      subtitle: Text(preview, style: const TextStyle(fontSize: 10)),
+                      title: Text("User Finger Print $index"),
+                      subtitle: Text("${_enrolledTemplates[index].substring(0, 20)}..."),
                       trailing: IconButton(
-                        icon: const Icon(Icons.delete_outline, color: Colors.red),
+                        icon: const Icon(Icons.delete, size: 20),
                         onPressed: () => setState(() => _enrolledTemplates.removeAt(index)),
                       ),
                     ),
@@ -204,6 +200,17 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _actionButton(String label, IconData icon, VoidCallback? action) {
+    return ElevatedButton.icon(
+      onPressed: _isProcessing ? null : action,
+      icon: Icon(icon, size: 18),
+      label: Text(label),
+      style: ElevatedButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       ),
     );
   }

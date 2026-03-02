@@ -1,10 +1,7 @@
 package com.example.fingerprintsy
 
-import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.util.Base64
-import android.util.Log
 import android.view.KeyEvent
 import androidx.annotation.NonNull
 import com.za.finger.ZAAPI
@@ -26,10 +23,11 @@ class MainActivity : FlutterActivity() {
     private val bgPool = Executors.newSingleThreadExecutor()
     private val FINGER_POWER_PATCH = "/sys/devices/platform/m536as_gpio_pin/usbhub4_power"
     
-    private var ishavefinger = false
-    private val Image = ByteArray(256 * 360)
-    private var fpchar01 = ""
-    private var fpchar02 = ""
+    // Manufacturer's specific dimensions
+    private val IMG_WIDTH = 256
+    private val IMG_HEIGHT = 288
+    private val RAW_BUFFER_SIZE = 256 * 360 // The size they used in their well-running code
+    private val rawImage = ByteArray(RAW_BUFFER_SIZE)
 
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -37,7 +35,6 @@ class MainActivity : FlutterActivity() {
         zaclient = ZAAPI()
         za = ZAZJni()
 
-        // Power cycle the hardware on startup
         IO_Switch(FINGER_POWER_PATCH, 0)
         Thread.sleep(100)
         IO_Switch(FINGER_POWER_PATCH, 1)
@@ -45,12 +42,12 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "opendev" -> {
-                    // Start opening in a background thread to avoid UI freeze
                     bgPool.execute {
                         val status = zaclient.opendevice(this, 1, 4, 6, 0, 0)
                         Handler(Looper.getMainLooper()).post {
                             if (status == 1) {
-                                zaclient.ZAZSetImageSize(256 * 288)
+                                // Must match the hardware expected size
+                                zaclient.ZAZSetImageSize(IMG_WIDTH * IMG_HEIGHT)
                                 result.success(0)
                             } else {
                                 result.error("UNAVAILABLE", "Device open failed: $status", null)
@@ -60,25 +57,13 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "enroll" -> {
-                    val DEV_ADDR = -0x1 // 0xffffffff
-                    val len = IntArray(1)
-                    Arrays.fill(Image, 255.toByte())
-                    
-                    val ret = zaclient.ZAZGetImage(DEV_ADDR)
-                    if (ret == 0) {
-                        zaclient.ZAZUpImage(DEV_ADDR, Image, len)
-                        if (zaclient.ZAZGenChar(DEV_ADDR, 1) == 0) {
-                            val fpchar = ByteArray(512)
-                            if (zaclient.ZAZUpChar(DEV_ADDR, 1, fpchar, len) == 0) {
-                                val map = HashMap<String, Any>()
-                                map["text"] = encodeBase64(fpchar)
-                                map["bytes"] = Image
-                                result.success(map)
-                                return@setMethodCallHandler
-                            }
+                    bgPool.execute {
+                        val map = captureAndProcess()
+                        Handler(Looper.getMainLooper()).post {
+                            if (map != null) result.success(map) 
+                            else result.error("ENROLL_FAIL", "Capture failed", null)
                         }
                     }
-                    result.error("ENROLL_FAIL", "Capture failed", null)
                 }
 
                 "search" -> {
@@ -86,57 +71,117 @@ class MainActivity : FlutterActivity() {
                     val timeNum = call.argument<Number>("time")?.toLong() ?: 15000L
                     
                     bgPool.execute {
-                        val DEV_ADDR = -0x1
-                        val len = IntArray(1)
-                        val fpchar = ByteArray(512)
                         val start = System.currentTimeMillis()
-                        val searchImage = ByteArray(256 * 360)
+                        var foundMap: HashMap<String, Any>? = null
 
-                        var found = false
                         while (System.currentTimeMillis() - start < timeNum) {
-                            if (zaclient.ZAZGetImage(DEV_ADDR) != 0) {
-                                Thread.sleep(100)
-                                continue
-                            }
-                            if (zaclient.ZAZUpImage(DEV_ADDR, searchImage, len) != 0) continue
-                            if (zaclient.ZAZGenChar(DEV_ADDR, 1) != 0) continue
-                            if (zaclient.ZAZUpChar(DEV_ADDR, 1, fpchar, len) != 0) continue
-
-                            val currentFp = encodeBase64(fpchar)
-
-                            for (i in strList.indices) {
-                                val score = match2fp(currentFp, strList[i])
-                                if (score >= 30) {
-                                    val m = HashMap<String, Any>()
-                                    m["score"] = score
-                                    m["id"] = i
-                                    m["bytes"] = searchImage
-                                    Handler(Looper.getMainLooper()).post { result.success(m) }
-                                    found = true
-                                    break
+                            val map = captureAndProcess()
+                            if (map != null) {
+                                val currentFp = map["text"] as String
+                                for (i in strList.indices) {
+                                    val score = match2fp(currentFp, strList[i])
+                                    if (score >= 30) {
+                                        map["score"] = score
+                                        map["id"] = i
+                                        foundMap = map
+                                        break
+                                    }
                                 }
                             }
-                            if (found) break
+                            if (foundMap != null) break
+                            Thread.sleep(100)
                         }
-                        if (!found) {
-                            val m = HashMap<String, Any>()
-                            m["score"] = -2
-                            m["id"] = -1
-                            m["bytes"] = ByteArray(256 * 360) { 255.toByte() }
-                            Handler(Looper.getMainLooper()).post { result.success(m) }
+
+                        Handler(Looper.getMainLooper()).post {
+                            if (foundMap != null) {
+                                result.success(foundMap)
+                            } else {
+                                val failMap = HashMap<String, Any>()
+                                failMap["score"] = -2
+                                failMap["id"] = -1
+                                result.success(failMap)
+                            }
                         }
                     }
                 }
-
-                "match2fp" -> {
-                    // Use arguments or the stored fpchar variables
-                    val ret = match2fp(fpchar01, fpchar02)
-                    result.success(ret)
-                }
-
                 else -> result.notImplemented()
             }
         }
+    }
+
+    private fun captureAndProcess(): HashMap<String, Any>? {
+        val DEV_ADDR = -0x1
+        val len = IntArray(1)
+        val fpchar = ByteArray(512)
+
+        if (zaclient.ZAZGetImage(DEV_ADDR) == 0) {
+            zaclient.ZAZUpImage(DEV_ADDR, rawImage, len)
+            if (zaclient.ZAZGenChar(DEV_ADDR, 1) == 0) {
+                if (zaclient.ZAZUpChar(DEV_ADDR, 1, fpchar, len) == 0) {
+                    
+                    // --- THE MANUFACTURER'S LOOP ---
+                    // Convert Grayscale (1 byte) to RGB (3 bytes)
+                    val rgbData = ByteArray(IMG_WIDTH * IMG_HEIGHT * 3)
+                    for (i in 0 until IMG_HEIGHT) {
+                        for (j in 0 until IMG_WIDTH) {
+                            val gray = rawImage[i * IMG_WIDTH + j]
+                            val base = (i * IMG_WIDTH * 3) + (j * 3)
+                            rgbData[base] = gray     // R
+                            rgbData[base + 1] = gray // G
+                            rgbData[base + 2] = gray // B
+                        }
+                    }
+
+                    val res = HashMap<String, Any>()
+                    res["text"] = encodeBase64Custom(fpchar)
+                    res["bytes"] = addBMP24Header(IMG_WIDTH, IMG_HEIGHT, rgbData)
+                    return res
+                }
+            }
+        }
+        return null
+    }
+
+    private fun addBMP24Header(width: Int, height: Int, data: ByteArray): ByteArray {
+        val headerSize = 54
+        val bmp = ByteArray(headerSize + data.size)
+        val totalSize = bmp.size
+
+        bmp[0] = 'B'.toByte(); bmp[1] = 'M'.toByte()
+        bmp[2] = (totalSize and 0xFF).toByte()
+        bmp[3] = (totalSize shr 8 and 0xFF).toByte()
+        bmp[4] = (totalSize shr 16 and 0xFF).toByte()
+        bmp[5] = (totalSize shr 24 and 0xFF).toByte()
+        bmp[10] = headerSize.toByte()
+
+        bmp[14] = 40.toByte()
+        bmp[18] = (width and 0xFF).toByte(); bmp[19] = (width shr 8 and 0xFF).toByte()
+        
+        // Manufacturer uses negative height to flip the image
+        val negHeight = -height
+        bmp[22] = (negHeight and 0xFF).toByte()
+        bmp[23] = (negHeight shr 8 and 0xFF).toByte()
+        bmp[24] = (negHeight shr 16 and 0xFF).toByte()
+        bmp[25] = (negHeight shr 24 and 0xFF).toByte()
+
+        bmp[26] = 1.toByte()
+        bmp[28] = 24.toByte() // 24-bit RGB
+
+        System.arraycopy(data, 0, bmp, headerSize, data.size)
+        return bmp
+    }
+
+    // Using the custom BASE64 logic to match their "well-running" version
+    private fun encodeBase64Custom(input: ByteArray): String {
+        return android.util.Base64.encodeToString(input, android.util.Base64.NO_WRAP)
+    }
+
+    private fun match2fp(fp1: String, fp2: String): Int {
+        return try {
+            val b1 = android.util.Base64.decode(fp1, android.util.Base64.DEFAULT)
+            val b2 = android.util.Base64.decode(fp2, android.util.Base64.DEFAULT)
+            za.ZAZMatch2Fp(b1, b2)
+        } catch (e: Exception) { 0 }
     }
 
     private fun IO_Switch(path: String, on: Int): Int {
@@ -147,27 +192,6 @@ class MainActivity : FlutterActivity() {
             writer.write(on.toString())
             writer.close()
             1
-        } catch (e: IOException) {
-            0
-        }
-    }
-
-    private fun match2fp(fp1: String, fp2: String): Int {
-        if (fp1.isEmpty() || fp2.isEmpty()) return 0
-        return try {
-            val b1 = Base64.decode(fp1, Base64.DEFAULT)
-            val b2 = Base64.decode(fp2, Base64.DEFAULT)
-            if (b1.size == 512 && b2.size == 512) za.ZAZMatch2Fp(b1, b2) else 0
-        } catch (e: Exception) { 0 }
-    }
-
-    private fun encodeBase64(input: ByteArray): String {
-        return Base64.encodeToString(input, Base64.NO_WRAP)
-    }
-
-    override fun onDestroy() {
-        IO_Switch(FINGER_POWER_PATCH, 0) // Turn off sensor to save battery
-        bgPool.shutdownNow()
-        super.onDestroy()
+        } catch (e: IOException) { 0 }
     }
 }
